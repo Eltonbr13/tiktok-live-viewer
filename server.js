@@ -145,7 +145,7 @@ app.get('/api/proxy/stream', (req, res) => {
   const headers = { ...TIKTOK_HEADERS };
   if (req.headers.range) headers['Range'] = req.headers.range;
 
-  const proxyReq = lib.get(targetUrl, { headers, timeout: 30000 }, (cdnRes) => {
+  const proxyReq = lib.get(targetUrl, { headers }, (cdnRes) => {
     res.status(cdnRes.statusCode);
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -169,17 +169,15 @@ app.get('/api/proxy/stream', (req, res) => {
     if (res.flushHeaders) res.flushHeaders();
 
     cdnRes.pipe(res);
-    req.on('close', () => cdnRes.destroy());
+    req.on('close', () => {
+      cdnRes.destroy();
+      proxyReq.destroy();
+    });
   });
 
   proxyReq.on('error', (err) => {
     console.error('[proxy/stream] Erro:', err.message);
     if (!res.headersSent) res.status(502).send('Proxy error: ' + err.message);
-  });
-
-  proxyReq.on('timeout', () => {
-    proxyReq.destroy();
-    if (!res.headersSent) res.status(504).send('Proxy timeout');
   });
 });
 
@@ -195,14 +193,12 @@ app.get('/api/live/chat', async (req, res) => {
     return res.status(400).json({ error: 'Username inválido.' });
   }
 
-  // SSE setup - disable all buffering
+  // SSE setup - disable proxy buffering (do NOT set invalid Transfer-Encoding: identity)
   res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
+    'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
-    'Content-Encoding': 'identity',
-    'Transfer-Encoding': 'identity',
     'Access-Control-Allow-Origin': '*'
   });
 
