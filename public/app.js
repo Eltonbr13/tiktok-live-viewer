@@ -277,9 +277,9 @@ function updateUI(data) {
 function initPlayer() {
   if (!currentStreamData?.streams || !currentStreamData.isLive) return;
   if (playerInitializing) return;
-  playerInitializing = true;
 
   destroyPlayer();
+  playerInitializing = true;
   showOverlay(true, 'Iniciando stream ao vivo...');
 
   const isSafariOrIOS = /^((?!chrome|android).)*safari/i.test(navigator.userAgent)
@@ -296,19 +296,19 @@ function initPlayer() {
   // Fallback timer: if nothing plays in 15s, switch protocol once
   clearTimeout(playAttemptTimeout);
   playAttemptTimeout = setTimeout(() => {
-    if (playerInitializing || (videoElement.paused && videoElement.readyState < 2)) {
+    if (videoElement.paused && videoElement.readyState < 2) {
       console.warn('[player] Timeout! Tentando protocolo alternativo...');
       showToast('Ajustando protocolo...');
       playerInitializing = false;
 
-      if (currentEngine === 'flv') {
+      if (currentEngine === 'flv' && currentStreamData.streams.hlsMaster) {
         currentEngine = 'hls';
         engineSelect.value = 'hls';
         initHlsPlayer(false);
-      } else if (currentEngine === 'hls' && window.mpegts && mpegts.isSupported()) {
+      } else if (currentEngine === 'hls' && window.mpegts && mpegts.isSupported() && currentStreamData.streams.bestFlv) {
         currentEngine = 'flv';
         engineSelect.value = 'flv';
-        initFlvPlayer();
+        initFlvPlayer(null, false);
       } else {
         showOverlay(true, 'Stream instável. Clique em Tentar Novamente ou troque o protocolo.', true);
       }
@@ -316,7 +316,7 @@ function initPlayer() {
   }, 15000);
 
   if (currentEngine === 'flv') {
-    initFlvPlayer();
+    initFlvPlayer(null, false);
   } else {
     initHlsPlayer(false);
   }
@@ -324,9 +324,9 @@ function initPlayer() {
 
 /**
  * FLV Player via mpegts.js
- * Always uses proxy on Render to avoid CORS issues with TikTok CDN auth headers.
+ * Tries direct TikTok CDN first (zero server lag); falls back to proxy if CORS/network fails.
  */
-function initFlvPlayer(selectedQuality = null) {
+function initFlvPlayer(selectedQuality = null, useProxy = false) {
   if (!window.mpegts || !mpegts.isSupported()) {
     console.log('[flv] mpegts não suportado, usando HLS');
     engineSelect.value = 'hls';
@@ -357,11 +357,11 @@ function initFlvPlayer(selectedQuality = null) {
     return;
   }
 
-  // On Render, always proxy FLV through the server to handle CORS + auth
   const apiBase = getApiBase();
   const proxyUrl = `${apiBase}/api/proxy/stream?url=${encodeURIComponent(flvUrl)}`;
+  const playUrl = useProxy ? proxyUrl : flvUrl;
 
-  console.log('[flv] Iniciando player FLV via proxy...');
+  console.log(`[flv] Iniciando player FLV (${useProxy ? 'via proxy' : 'CDN direto'})...`);
 
   try {
     if (currentFlvPlayer) {
@@ -375,7 +375,7 @@ function initFlvPlayer(selectedQuality = null) {
     currentFlvPlayer = mpegts.createPlayer({
       type: 'flv',
       isLive: true,
-      url: proxyUrl,
+      url: playUrl,
       hasAudio: true,
       hasVideo: true,
       cors: true
@@ -383,13 +383,11 @@ function initFlvPlayer(selectedQuality = null) {
       enableWorker: true,
       lazyLoad: false,
       enableStashBuffer: true,
-      stashInitialSize: 384,
-      liveBufferLatencyChasing: true,
-      liveBufferLatencyMaxLatency: 10,
-      liveBufferLatencyMinRemain: 1.5,
+      stashInitialSize: 512,
+      liveBufferLatencyChasing: false,
       autoCleanupSourceBuffer: true,
       autoCleanupMaxBackwardDuration: 20,
-      autoCleanupMinBackwardDuration: 5,
+      autoCleanupMinBackwardDuration: 10,
       fixAudioTimestampGap: true
     });
 
@@ -403,17 +401,18 @@ function initFlvPlayer(selectedQuality = null) {
       console.warn('[flv] Erro mpegts:', errType, errDetail, errInfo);
       playerInitializing = false;
 
-      // On network error, try HLS as fallback
-      if (errType === mpegts.ErrorTypes.NETWORK_ERROR || errType === mpegts.ErrorTypes.IO_ERROR) {
-        if (currentStreamData.streams.hlsMaster) {
-          console.log('[flv] Fallback para HLS...');
-          destroyPlayer();
-          engineSelect.value = 'hls';
-          currentEngine = 'hls';
-          initHlsPlayer(false);
-        } else {
-          showOverlay(true, 'Erro de rede no stream. Clique em Tentar Novamente.', true);
-        }
+      if (!useProxy) {
+        console.log('[flv] CDN direto falhou, tentando via proxy...');
+        destroyPlayer();
+        initFlvPlayer(selectedQuality, true);
+      } else if (currentStreamData.streams.hlsMaster) {
+        console.log('[flv] Proxy FLV falhou, fallback para HLS...');
+        destroyPlayer();
+        engineSelect.value = 'hls';
+        currentEngine = 'hls';
+        initHlsPlayer(false);
+      } else {
+        showOverlay(true, 'Erro de rede no stream. Clique em Tentar Novamente.', true);
       }
     });
 
