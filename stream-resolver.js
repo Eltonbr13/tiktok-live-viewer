@@ -1,5 +1,11 @@
-const https = require('https');
-const http = require('http');
+const { TikTokLiveConnection } = require('tiktok-live-connector');
+
+const CLEAN_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+  'Referer': 'https://www.tiktok.com/'
+};
 
 /**
  * Normalizes username from strings like '@usuario', 'usuario', 'https://www.tiktok.com/@usuario/live'
@@ -14,37 +20,11 @@ function normalizeUsername(input) {
 }
 
 /**
- * HTTP GET helper returning body as string
+ * Parses stream URLs from TikTok live_core_sdk_data / streamData pull_data structure
  */
-function httpGet(url, headers = {}) {
-  return new Promise((resolve, reject) => {
-    const lib = url.startsWith('https') ? https : http;
-    const req = lib.get(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-        'Referer': 'https://www.tiktok.com/',
-        ...headers
-      },
-      timeout: 15000
-    }, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => resolve({ status: res.statusCode, body: data, headers: res.headers }));
-    });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
-  });
-}
-
-/**
- * Parses stream URLs from TikTok streamData pull_data structure
- */
-function parseStreamData(streamDataObj) {
+function parseSdkStreamData(streamDataObj) {
   if (!streamDataObj) return null;
   try {
-    // Handle nested pull_data.stream_data
     let raw = streamDataObj;
     if (raw.pull_data?.stream_data) {
       raw = typeof raw.pull_data.stream_data === 'string'
@@ -72,172 +52,26 @@ function parseStreamData(streamDataObj) {
       }
     }
 
+    for (const [k, val] of Object.entries(data)) {
+      if (k === 'ao') continue;
+      const m = val?.main;
+      if (m) {
+        if (m.flv && !Object.values(flvMap).includes(m.flv)) {
+          flvMap[k.toUpperCase()] = m.flv;
+        }
+        if (!hlsMaster && m.hls) hlsMaster = m.hls;
+      }
+    }
+
     if (Object.keys(flvMap).length === 0 && !hlsMaster) return null;
     return { flvMap, hlsMaster };
-  } catch (e) {
+  } catch {
     return null;
   }
 }
 
 /**
- * Method 1: TikTok Web API - api-live/user/room
- * Most reliable, works without login.
- */
-async function fetchViaWebApi(cleanUser) {
-  // TikTok Web API for live room info
-  const url = `https://www.tiktok.com/api/live/detail/?aid=1988&uniqueId=${encodeURIComponent(cleanUser)}`;
-  
-  try {
-    const res = await httpGet(url);
-    if (res.status === 200) {
-      const json = JSON.parse(res.body);
-      if (json?.liveRoomUserInfo?.user) {
-        return json;
-      }
-    }
-  } catch (e) {
-    // ignore, try next
-  }
-  return null;
-}
-
-/**
- * Method 2: TikTok Webcast API for stream data
- */
-async function fetchViaWebcastApi(uniqueId) {
-  const url = `https://webcast.tiktok.com/webcast/room/info/?aid=1988&uniqueId=${encodeURIComponent(uniqueId)}&device_platform=web&region=US`;
-  
-  try {
-    const res = await httpGet(url);
-    if (res.status === 200) {
-      const json = JSON.parse(res.body);
-      if (json?.data) return json.data;
-    }
-  } catch (e) {
-    // ignore
-  }
-  return null;
-}
-
-/**
- * Method 3: Scrape TikTok live page HTML for SIGI_STATE data
- * Most robust fallback - gets everything from the page.
- */
-async function fetchViaPageScrape(cleanUser) {
-  const url = `https://www.tiktok.com/@${cleanUser}/live`;
-  
-  try {
-    const res = await httpGet(url, {
-      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      'Accept-Encoding': 'gzip, deflate, br',
-      'sec-fetch-site': 'none',
-      'sec-fetch-mode': 'navigate',
-      'sec-fetch-dest': 'document',
-      'Cache-Control': 'max-age=0'
-    });
-
-    if (res.status !== 200) return null;
-    const html = res.body;
-
-    // Extract SIGI_STATE JSON
-    const sigiMatch = html.match(/<script id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/);
-    if (sigiMatch) {
-      try {
-        const sigiData = JSON.parse(sigiMatch[1]);
-        return { type: 'sigi', data: sigiData };
-      } catch {}
-    }
-
-    // Extract __NEXT_DATA__
-    const nextMatch = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-    if (nextMatch) {
-      try {
-        const nextData = JSON.parse(nextMatch[1]);
-        return { type: 'next', data: nextData };
-      } catch {}
-    }
-
-    return null;
-  } catch (e) {
-    return null;
-  }
-}
-
-/**
- * Extracts stream info from SIGI_STATE data
- */
-function extractFromSigiState(sigiData, cleanUser) {
-  try {
-    // Navigate common SIGI_STATE structure
-    const liveData = sigiData?.LiveRoom || sigiData?.liveRoom;
-    if (!liveData) return null;
-
-    const liveRoomInfo = liveData?.liveRoomInfo;
-    if (!liveRoomInfo) return null;
-
-    const roomId = liveRoomInfo.roomId?.toString() || liveRoomInfo.id_str || '';
-    const status = liveRoomInfo.status;
-    const isLive = status === 2;
-
-    // Stream data
-    const streamDataObj = liveRoomInfo.streamData;
-    const streamUrl = liveRoomInfo.stream_url;
-
-    let flvMap = {};
-    let hlsMaster = '';
-
-    // Try streamData first (richer)
-    if (streamDataObj) {
-      const parsed = parseStreamData(streamDataObj);
-      if (parsed) {
-        flvMap = parsed.flvMap;
-        hlsMaster = parsed.hlsMaster;
-      }
-    }
-
-    // Fallback to stream_url
-    if (streamUrl && Object.keys(flvMap).length === 0) {
-      const flvUrls = streamUrl.flv_pull_url || {};
-      const hls = streamUrl.hls_pull_url_map?.FULL_HD1 || streamUrl.hls_pull_url || '';
-      for (const [k, v] of Object.entries(flvUrls)) {
-        if (v) flvMap[k] = v;
-      }
-      hlsMaster = hlsMaster || hls;
-    }
-
-    const owner = liveRoomInfo.owner || {};
-    const stats = liveRoomInfo.liveRoomStats || {};
-
-    return {
-      username: cleanUser,
-      isLive,
-      roomId,
-      title: liveRoomInfo.title || 'Live no TikTok',
-      owner: {
-        id: owner.id || roomId,
-        nickname: owner.nickName || owner.nickname || cleanUser,
-        displayId: owner.uniqueId || cleanUser,
-        avatar: owner.avatarThumb?.urlList?.[0] || owner.avatar_thumb?.url_list?.[0] || ''
-      },
-      stats: {
-        viewerCount: stats.userCount || 0,
-        likeCount: stats.likeCount || 0
-      },
-      streams: {
-        hlsMaster,
-        flvMap,
-        qualities: buildQualities(flvMap, hlsMaster),
-        bestFlv: flvMap.FULL_HD1 || flvMap.HD1 || flvMap.ORIGION || Object.values(flvMap)[0] || '',
-        bestHls: hlsMaster
-      }
-    };
-  } catch (e) {
-    return null;
-  }
-}
-
-/**
- * Build quality options array
+ * Build quality options array for the UI dropdown
  */
 function buildQualities(flvMap, hlsMaster) {
   const qualityLabels = {
@@ -250,10 +84,6 @@ function buildQualities(flvMap, hlsMaster) {
 
   const qualities = [];
 
-  if (hlsMaster) {
-    qualities.push({ format: 'hls', quality: 'auto', label: 'HLS (Auto / Estável)', url: hlsMaster });
-  }
-
   for (const [key, url] of Object.entries(flvMap)) {
     if (url) {
       qualities.push({
@@ -265,12 +95,38 @@ function buildQualities(flvMap, hlsMaster) {
     }
   }
 
+  if (hlsMaster) {
+    qualities.push({
+      format: 'hls',
+      quality: 'auto',
+      label: 'HLS (Auto)',
+      url: hlsMaster
+    });
+  }
+
   return qualities;
 }
 
 /**
+ * Helper to fetch JSON with timeout
+ */
+async function fetchJson(url, timeoutMs = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: CLEAN_HEADERS,
+      signal: controller.signal
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Main: Resolves room info and stream URLs for a TikTok user without login.
- * Tries multiple methods in order of reliability.
  */
 async function getLiveStreamData(username) {
   const cleanUser = normalizeUsername(username);
@@ -278,162 +134,195 @@ async function getLiveStreamData(username) {
 
   console.log(`[resolver] Buscando dados de @${cleanUser}...`);
 
-  // ── Method 1: Page scrape (most reliable for stream URLs) ──
-  const scraped = await fetchViaPageScrape(cleanUser);
-  if (scraped) {
-    if (scraped.type === 'sigi') {
-      const result = extractFromSigiState(scraped.data, cleanUser);
-      if (result) {
-        console.log(`[resolver] ✅ Dados obtidos via SIGI_STATE. Live: ${result.isLive}, FLV: ${!!result.streams.bestFlv}, HLS: ${!!result.streams.hlsMaster}`);
-        return result;
-      }
-    }
-  }
-
-  // ── Method 2: tiktok-live-connector web client ──
+  // ── Method 1: Direct clean HTTPS fetch to api-live/user/room/ ──
   try {
-    const { TikTokLiveConnection } = require('tiktok-live-connector');
-    const conn = new TikTokLiveConnection(cleanUser, {});
+    const apiUrl = `https://www.tiktok.com/api-live/user/room/?aid=1988&uniqueId=${encodeURIComponent(cleanUser)}&sourceType=54`;
+    const apiRes = await fetchJson(apiUrl);
 
-    let apiLiveRes;
-    try {
-      apiLiveRes = await conn.webClient.getJsonObjectFromTikTokApi('api-live/user/room/', {
-        ...conn.webClient.clientParams,
-        uniqueId: cleanUser,
-        sourceType: '54'
-      });
-    } catch (err1) {
-      // Retry once
-      const conn2 = new TikTokLiveConnection(cleanUser, {});
-      apiLiveRes = await conn2.webClient.getJsonObjectFromTikTokApi('api-live/user/room/', {
-        ...conn2.webClient.clientParams,
-        uniqueId: cleanUser,
-        sourceType: '54'
-      });
-    }
+    if (apiRes?.data?.user || apiRes?.data?.liveRoom) {
+      const user = apiRes.data.user || {};
+      const liveRoom = apiRes.data.liveRoom || {};
+      const roomId = user.roomId ? String(user.roomId) : '';
+      let isLive = liveRoom.status === 2;
 
-    if (apiLiveRes?.data) {
-      const user = apiLiveRes.data?.user || {};
-      const liveRoom = apiLiveRes.data?.liveRoom || {};
-      const roomId = user.roomId?.toString() || '';
-      const isLive = liveRoom.status === 2;
+      if (!roomId) {
+        return {
+          username: cleanUser,
+          isLive: false,
+          status: 'offline',
+          roomId: '',
+          title: liveRoom.title || '',
+          owner: {
+            id: user.id || '',
+            nickname: user.nickname || cleanUser,
+            displayId: user.uniqueId || cleanUser,
+            avatar: user.avatarThumb?.url_list?.[0] || ''
+          },
+          stats: { viewerCount: 0, likeCount: 0 },
+          streams: { hlsMaster: '', flvMap: {}, qualities: [], bestFlv: '', bestHls: '' }
+        };
+      }
 
       let flvMap = {};
       let hlsMaster = '';
+      let roomData = {};
 
       if (isLive) {
-        const fastStreams = parseStreamData(liveRoom.streamData);
+        const fastStreams = parseSdkStreamData(liveRoom.streamData);
         if (fastStreams) {
           flvMap = fastStreams.flvMap;
           hlsMaster = fastStreams.hlsMaster;
         }
+      }
 
-        // Fallback: webcast room/info
-        if (Object.keys(flvMap).length === 0 && roomId) {
-          try {
-            const roomInfoRes = await conn.webClient.getJsonObjectFromWebcastApi('room/info/', {
-              ...conn.webClient.clientParams,
-              room_id: roomId
-            }, false);
-            const roomData = roomInfoRes?.data || {};
-            const streamUrl = roomData.stream_url || {};
-            if (streamUrl.flv_pull_url) {
-              for (const [k, v] of Object.entries(streamUrl.flv_pull_url)) {
-                if (v) flvMap[k] = v;
-              }
-            }
-            hlsMaster = hlsMaster || streamUrl.hls_pull_url || '';
-          } catch (e) {
-            console.warn('[resolver] webcast room/info fallback falhou:', e.message);
+      // If live and missing streams (or need richer room info), fetch webcast room/info
+      if (isLive && Object.keys(flvMap).length === 0 && !hlsMaster) {
+        try {
+          const roomJson = await fetchJson(`https://webcast.tiktok.com/webcast/room/info/?aid=1988&room_id=${encodeURIComponent(roomId)}`);
+          roomData = roomJson?.data || {};
+          if (roomData.status === 2) isLive = true;
+          const su = roomData.stream_url || {};
+          const sdkParsed = parseSdkStreamData(su.live_core_sdk_data);
+          if (sdkParsed) {
+            flvMap = { ...sdkParsed.flvMap };
+            hlsMaster = sdkParsed.hlsMaster || '';
           }
+          if (su.flv_pull_url) {
+            for (const [k, v] of Object.entries(su.flv_pull_url)) {
+              if (v && !flvMap[k]) flvMap[k] = v;
+            }
+          }
+          if (!hlsMaster) {
+            hlsMaster = su.hls_pull_url || su.hls_pull_url_map?.FULL_HD1 || su.hls_pull_url_map?.HD1 || '';
+          }
+        } catch (e) {
+          console.warn(`[resolver] webcast room/info falhou: ${e.message}`);
         }
       }
 
-      const avatar = user.avatarThumb?.url_list?.[0] || liveRoom.coverUrl || '';
+      const avatar = user.avatarThumb?.url_list?.[0]
+        || roomData.owner?.avatar_thumb?.url_list?.[0]
+        || liveRoom.coverUrl
+        || '';
+
       const result = {
         username: cleanUser,
         isLive,
         status: isLive ? 'live' : 'offline',
         roomId,
-        title: liveRoom.title || 'Live no TikTok',
+        title: liveRoom.title || roomData.title || 'Live no TikTok',
         owner: {
-          id: user.id || roomId,
-          nickname: user.nickname || cleanUser,
-          displayId: user.uniqueId || cleanUser,
+          id: user.id || roomData.owner?.id_str || roomId,
+          nickname: user.nickname || roomData.owner?.nickname || cleanUser,
+          displayId: user.uniqueId || roomData.owner?.display_id || cleanUser,
           avatar
         },
         stats: {
-          viewerCount: liveRoom.liveRoomStats?.userCount || 0,
-          likeCount: liveRoom.liveRoomStats?.likeCount || 0
+          viewerCount: liveRoom.liveRoomStats?.userCount || roomData.user_count || 0,
+          likeCount: roomData.like_count || 0
         },
         streams: {
           hlsMaster,
           flvMap,
           qualities: buildQualities(flvMap, hlsMaster),
-          bestFlv: flvMap.FULL_HD1 || flvMap.HD1 || flvMap.ORIGION || Object.values(flvMap)[0] || '',
+          bestFlv: flvMap.HD1 || flvMap.FULL_HD1 || flvMap.ORIGION || Object.values(flvMap)[0] || '',
           bestHls: hlsMaster
         }
       };
 
-      console.log(`[resolver] ✅ Dados via tiktok-live-connector. Live: ${isLive}, FLV: ${!!result.streams.bestFlv}, HLS: ${!!hlsMaster}`);
+      console.log(`[resolver] ✅ @${cleanUser} via HTTPS api-live | Live=${isLive} | FLV=${!!result.streams.bestFlv} | HLS=${!!hlsMaster}`);
       return result;
     }
   } catch (err) {
-    console.warn('[resolver] tiktok-live-connector falhou:', err.message);
+    console.warn(`[resolver] HTTPS api-live falhou para @${cleanUser}: ${err.message}`);
   }
 
-  // ── Method 3: Direct TikTok API endpoints ──
+  // ── Method 2: tiktok-live-connector fetchRoomInfo() fallback ──
   try {
-    const url = `https://www.tiktok.com/api/live/detail/?aid=1988&uniqueId=${encodeURIComponent(cleanUser)}`;
-    const res = await httpGet(url);
-    if (res.status === 200) {
-      const json = JSON.parse(res.body);
-      const userInfo = json?.liveRoomUserInfo?.user || json?.userInfo?.user || {};
-      const liveRoom = json?.liveRoomUserInfo?.liveRoom || json?.liveRoom || {};
+    const conn = new TikTokLiveConnection(cleanUser, {});
+    const info = await conn.fetchRoomInfo();
+    const roomData = info?.data || info;
 
-      const roomId = userInfo.roomId?.toString() || liveRoom.id?.toString() || '';
-      const isLive = liveRoom.status === 2 || json?.status === 2;
+    if (roomData && (roomData.id_str || roomData.id || roomData.status !== undefined)) {
+      const roomId = String(roomData.id_str || roomData.id || '');
+      const isLive = roomData.status === 2;
 
       let flvMap = {};
       let hlsMaster = '';
 
-      if (isLive) {
-        const fastStreams = parseStreamData(liveRoom.streamData);
-        if (fastStreams) {
-          flvMap = fastStreams.flvMap;
-          hlsMaster = fastStreams.hlsMaster;
+      if (isLive && roomData.stream_url) {
+        const su = roomData.stream_url;
+        const sdkParsed = parseSdkStreamData(su.live_core_sdk_data);
+        if (sdkParsed) {
+          flvMap = { ...sdkParsed.flvMap };
+          hlsMaster = sdkParsed.hlsMaster || '';
+        }
+        if (su.flv_pull_url && typeof su.flv_pull_url === 'object') {
+          for (const [k, v] of Object.entries(su.flv_pull_url)) {
+            if (v && !flvMap[k]) flvMap[k] = v;
+          }
+        }
+        if (!hlsMaster) {
+          hlsMaster = su.hls_pull_url
+            || su.hls_pull_url_map?.FULL_HD1
+            || su.hls_pull_url_map?.HD1
+            || Object.values(su.hls_pull_url_map || {})[0]
+            || '';
         }
       }
 
-      if (roomId) {
-        return {
-          username: cleanUser,
-          isLive,
-          status: isLive ? 'live' : 'offline',
-          roomId,
-          title: liveRoom.title || 'Live no TikTok',
-          owner: {
-            id: userInfo.id || roomId,
-            nickname: userInfo.nickName || userInfo.nickname || cleanUser,
-            displayId: userInfo.uniqueId || cleanUser,
-            avatar: userInfo.avatarThumb?.urlList?.[0] || userInfo.avatarMedium?.urlList?.[0] || ''
-          },
-          stats: { viewerCount: liveRoom.userCount || 0 },
-          streams: {
-            hlsMaster,
-            flvMap,
-            qualities: buildQualities(flvMap, hlsMaster),
-            bestFlv: flvMap.FULL_HD1 || flvMap.HD1 || flvMap.ORIGION || Object.values(flvMap)[0] || '',
-            bestHls: hlsMaster
-          }
-        };
-      }
+      const owner = roomData.owner || {};
+      const avatar = owner.avatar_thumb?.url_list?.[0]
+        || owner.avatar_medium?.url_list?.[0]
+        || roomData.cover?.url_list?.[0]
+        || '';
+
+      const result = {
+        username: cleanUser,
+        isLive,
+        status: isLive ? 'live' : 'offline',
+        roomId,
+        title: roomData.title || 'Live no TikTok',
+        owner: {
+          id: owner.id_str || String(owner.id || roomId),
+          nickname: owner.nickname || cleanUser,
+          displayId: owner.display_id || cleanUser,
+          avatar
+        },
+        stats: {
+          viewerCount: roomData.user_count || 0,
+          likeCount: roomData.like_count || 0
+        },
+        streams: {
+          hlsMaster,
+          flvMap,
+          qualities: buildQualities(flvMap, hlsMaster),
+          bestFlv: flvMap.HD1 || flvMap.FULL_HD1 || flvMap.ORIGION || Object.values(flvMap)[0] || '',
+          bestHls: hlsMaster
+        }
+      };
+
+      console.log(`[resolver] ✅ @${cleanUser} via fetchRoomInfo | Live=${isLive} | FLV=${!!result.streams.bestFlv} | HLS=${!!hlsMaster}`);
+      return result;
     }
-  } catch (e) {
-    console.warn('[resolver] Direct API fallhou:', e.message);
+  } catch (err) {
+    console.warn(`[resolver] fetchRoomInfo falhou para @${cleanUser}: ${err.message}`);
+    const msg = (err.message || '').toLowerCase();
+    if (msg.includes('offline') || msg.includes('not live') || msg.includes('room id') || msg.includes('roomid')) {
+      return {
+        username: cleanUser,
+        isLive: false,
+        status: 'offline',
+        roomId: '',
+        title: '',
+        owner: { id: '', nickname: cleanUser, displayId: cleanUser, avatar: '' },
+        stats: { viewerCount: 0, likeCount: 0 },
+        streams: { hlsMaster: '', flvMap: {}, qualities: [], bestFlv: '', bestHls: '' }
+      };
+    }
   }
 
-  throw new Error(`Não foi possível obter dados de @${cleanUser}. Verifique se o username está correto.`);
+  throw new Error(`Não foi possível consultar @${cleanUser}. Verifique o @usuário ou tente novamente em instantes.`);
 }
 
 module.exports = { normalizeUsername, getLiveStreamData };
